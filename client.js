@@ -1,8 +1,17 @@
 (() => {
   const MAP = window.MAP_DATA;
 
+  // Per-tab persistent session ID (survives F5 reload, unique on new tabs!)
+  if (!window.name || !window.name.startsWith('k4sess_')) {
+    const rnd = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2) + Date.now().toString(36);
+    window.name = 'k4sess_' + rnd;
+  }
+  const TAB_SESSION_ID = window.name;
+
   // ==========================================================================
-  // WEB AUDIO PROCEDURAL SFX (NO EXTERNAL ASSETS NEEDED)
+  // WEB AUDIO PROCEDURAL SFX
   // ==========================================================================
   let soundEnabled = true;
   let audioCtx = null;
@@ -77,16 +86,33 @@
   }
 
   // ==========================================================================
-  // STATE & NETWORKING
+  // UNIFIED NETWORKING: WEBRTC (PEERJS P2P) + LOCAL LAN WEBSOCKET
   // ==========================================================================
+  const PEER_PREFIX = 'karantina4-v1-';
+  const PEER_OPTIONS = {
+    config: {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun2.l.google.com:19302' }
+      ]
+    }
+  };
+
+  let transportMode = null; // 'p2p-host' | 'p2p-guest' | 'lan'
+  let activeRoomCode = '';
+  let peerInstance = null;
+  let guestConn = null;
+  let localHostEngine = null;
   let ws = null;
+  let sendFn = null;
+
   let myId = null;
   let state = null;
   let prevPhase = 'lobby';
-  let activeModalType = null; // 'task' | 'cctv' | 'sensors' | 'minimap' | 'crisis' | 'defuse'
+  let activeModalType = null;
 
-  // Smooth interpolated player coordinates for 60fps rendering
-  const renderPos = new Map(); // id -> { x, y, walkPhase }
+  const renderPos = new Map();
 
   const screens = {
     join: document.getElementById('screen-join'),
@@ -97,6 +123,23 @@
   function showScreen(name) {
     for (const [k, el] of Object.entries(screens)) {
       el.classList.toggle('active', k === name);
+    }
+  }
+
+  function setJoinFeedback(statusText, errorText) {
+    const st = document.getElementById('join-status');
+    const er = document.getElementById('join-error');
+    if (statusText) {
+      st.textContent = statusText;
+      st.classList.remove('hidden');
+    } else {
+      st.classList.add('hidden');
+    }
+    if (errorText) {
+      er.textContent = errorText;
+      er.classList.remove('hidden');
+    } else {
+      er.classList.add('hidden');
     }
   }
 
@@ -112,97 +155,326 @@
   }
 
   function send(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
+    if (sendFn) sendFn(obj);
+  }
+
+  function teardownConnection() {
+    sendFn = null;
+    if (localHostEngine) {
+      localHostEngine.destroy();
+      localHostEngine = null;
+    }
+    if (guestConn) {
+      try { guestConn.close(); } catch (_) {}
+      guestConn = null;
+    }
+    if (peerInstance) {
+      try { peerInstance.destroy(); } catch (_) {}
+      peerInstance = null;
+    }
+    if (ws) {
+      try { ws.close(); } catch (_) {}
+      ws = null;
+    }
+    state = null;
+    myId = null;
+    activeRoomCode = '';
+    transportMode = null;
+  }
+
+  function generateRoomCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let out = '';
+    for (let i = 0; i < 5; i++) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+  }
+
+  function handleIncomingMessage(msg) {
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'join_error') {
+      setJoinFeedback('', msg.message);
+      teardownConnection();
+      showScreen('join');
+      return;
+    }
+
+    if (msg.type === 'joined') {
+      myId = msg.playerId;
+      setJoinFeedback('', '');
+      return;
+    }
+
+    if (msg.type === 'toast') {
+      showToast(msg.text, msg.tone);
+      return;
+    }
+
+    if (msg.type === 'role_reveal') {
+      showRoleSplash(msg.role, msg.playerCount);
+      return;
+    }
+
+    if (msg.type === 'state') {
+      handleServerState(msg);
     }
   }
 
-  // Fetch LAN addresses for easy phone joining
-  fetch('/api/info')
-    .then(r => r.json())
-    .then(info => {
-      const box = document.getElementById('lan-urls');
-      if (info.lanUrls && info.lanUrls.length > 0) {
-        box.textContent = info.lanUrls.join('   |   ');
-      } else {
-        box.textContent = window.location.origin;
-      }
-    })
-    .catch(() => {});
+  // -------------------- MODE 1: P2P WEBRTC HOST --------------------
+  function startP2pHost(playerName) {
+    if (typeof window.Peer === 'undefined') {
+      setJoinFeedback('', 'PeerJS kütüphanesi yüklenemedi. İnternet bağlantınızı kontrol edin.');
+      return;
+    }
+    teardownConnection();
+    transportMode = 'p2p-host';
+    const code = generateRoomCode();
+    activeRoomCode = code;
+    setJoinFeedback(`Oda kuruluyor (${code})...`, '');
 
-  function connectAndJoin(name) {
+    const peer = new window.Peer(PEER_PREFIX + code, PEER_OPTIONS);
+    peerInstance = peer;
+
+    peer.on('open', () => {
+      localHostEngine = window.createKarantinaEngine(MAP, (targetClient, payload) => {
+        if (targetClient.isLocal) {
+          queueMicrotask(() => handleIncomingMessage(payload));
+        } else if (targetClient.conn && targetClient.conn.open) {
+          try { targetClient.conn.send(payload); } catch (_) {}
+        }
+      });
+
+      const localClient = { id: 'host_local', isLocal: true, playerId: null };
+      sendFn = (obj) => {
+        if (localHostEngine) localHostEngine.handleClientMessage(localClient, obj);
+      };
+
+      send({ type: 'join', name: playerName, sessionId: TAB_SESSION_ID });
+    });
+
+    peer.on('connection', (conn) => {
+      const remoteClient = { id: conn.peer, isLocal: false, conn, playerId: null };
+      conn.on('data', (data) => {
+        if (!localHostEngine) return;
+        const parsed = typeof data === 'string' ? safeJson(data) : data;
+        if (parsed) localHostEngine.handleClientMessage(remoteClient, parsed);
+      });
+      const onDrop = () => {
+        if (localHostEngine) localHostEngine.handleClientDisconnect(remoteClient);
+      };
+      conn.on('close', onDrop);
+      conn.on('error', onDrop);
+    });
+
+    peer.on('error', (err) => {
+      if (err && err.type === 'unavailable-id') {
+        startP2pHost(playerName);
+        return;
+      }
+      setJoinFeedback('', `Bağlantı hatası: ${err?.type || 'Bilinmeyen hata'}`);
+    });
+  }
+
+  // -------------------- MODE 2: P2P WEBRTC GUEST --------------------
+  function joinP2pRoom(playerName, rawCode) {
+    if (typeof window.Peer === 'undefined') {
+      setJoinFeedback('', 'PeerJS kütüphanesi yüklenemedi. İnternet bağlantınızı kontrol edin.');
+      return;
+    }
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (code.length < 4) {
+      setJoinFeedback('', 'Lütfen geçerli bir 5 haneli oda kodu girin.');
+      return;
+    }
+
+    teardownConnection();
+    transportMode = 'p2p-guest';
+    activeRoomCode = code;
+    setJoinFeedback(`${code} kodlu odaya bağlanılıyor...`, '');
+
+    const peer = new window.Peer(undefined, PEER_OPTIONS);
+    peerInstance = peer;
+    let connected = false;
+
+    const timeout = setTimeout(() => {
+      if (!connected) {
+        teardownConnection();
+        showScreen('join');
+        setJoinFeedback('', `${code} kodlu aktif bir oda bulunamadı. Kodu kontrol edin.`);
+      }
+    }, 10000);
+
+    peer.on('open', () => {
+      const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
+      guestConn = conn;
+
+      conn.on('open', () => {
+        connected = true;
+        clearTimeout(timeout);
+        sendFn = (obj) => {
+          if (conn.open) conn.send(obj);
+        };
+        send({ type: 'join', name: playerName, sessionId: TAB_SESSION_ID });
+      });
+
+      conn.on('data', (data) => {
+        const parsed = typeof data === 'string' ? safeJson(data) : data;
+        if (parsed) handleIncomingMessage(parsed);
+      });
+
+      conn.on('close', () => {
+        clearTimeout(timeout);
+        if (transportMode === 'p2p-guest') {
+          teardownConnection();
+          showScreen('join');
+          setJoinFeedback('', 'Oda kurucusuyla bağlantı kesildi.');
+        }
+      });
+    });
+
+    peer.on('error', (err) => {
+      clearTimeout(timeout);
+      teardownConnection();
+      showScreen('join');
+      setJoinFeedback('', err?.type === 'peer-unavailable'
+        ? `${code} kodlu oda bulunamadı veya kapatılmış.`
+        : `Bağlantı hatası: ${err?.type || 'Bilinmiyor'}`);
+    });
+  }
+
+  // -------------------- MODE 3: LOCAL LAN WEBSOCKET --------------------
+  function joinLocalLanServer(playerName) {
+    teardownConnection();
+    transportMode = 'lan';
+    setJoinFeedback('Yerel ağ sunucusuna bağlanılıyor...', '');
+
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(`${proto}//${location.host}`);
 
     ws.onopen = () => {
-      const savedSession = sessionStorage.getItem('k4_session') || '';
-      send({
-        type: 'join',
-        name,
-        sessionId: savedSession
-      });
+      sendFn = (obj) => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(obj));
+        }
+      };
+      send({ type: 'join', name: playerName, sessionId: TAB_SESSION_ID });
     };
 
     ws.onmessage = (ev) => {
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      const msg = safeJson(ev.data);
+      if (msg) handleIncomingMessage(msg);
+    };
 
-      if (msg.type === 'join_error') {
-        const errEl = document.getElementById('join-error');
-        errEl.textContent = msg.message;
-        errEl.classList.remove('hidden');
-        return;
-      }
-
-      if (msg.type === 'joined') {
-        myId = msg.playerId;
-        sessionStorage.setItem('k4_session', msg.sessionId);
-        document.getElementById('join-error').classList.add('hidden');
-        return;
-      }
-
-      if (msg.type === 'toast') {
-        showToast(msg.text, msg.tone);
-        return;
-      }
-
-      if (msg.type === 'role_reveal') {
-        showRoleSplash(msg.role, msg.playerCount);
-        return;
-      }
-
-      if (msg.type === 'state') {
-        handleServerState(msg);
-      }
+    ws.onerror = () => {
+      setJoinFeedback('', 'Yerel sunucuya ulaşılamadı. Online Oda Kur seçeneğini kullanabilirsiniz.');
     };
 
     ws.onclose = () => {
-      showToast('Sunucu bağlantısı koptu. Yeniden bağlanmak için sayfayı yenileyin.', 'danger');
+      if (transportMode === 'lan') {
+        teardownConnection();
+        showScreen('join');
+        setJoinFeedback('', 'Yerel sunucu bağlantısı kapandı.');
+      }
     };
   }
 
-  // Join UI
-  const nameInput = document.getElementById('input-name');
-  nameInput.value = localStorage.getItem('k4_name') || '';
+  function safeJson(str) {
+    try { return JSON.parse(str); } catch (_) { return null; }
+  }
 
-  document.getElementById('btn-join').addEventListener('click', () => {
+  // Check if running on local node server.js (/api/info exists)
+  fetch('./api/info')
+    .then(r => (r.ok ? r.json() : null))
+    .then(info => {
+      if (!info || !Array.isArray(info.lanUrls)) return;
+      document.getElementById('lan-direct-wrap').classList.remove('hidden');
+      const box = document.getElementById('lan-urls');
+      box.textContent = info.lanUrls.length > 0 ? info.lanUrls.join('   |   ') : window.location.origin;
+    })
+    .catch(() => {});
+
+  // Pre-fill Room Code from ?oda=XXXXX invite URL
+  const urlParams = new URLSearchParams(window.location.search);
+  const invitedCode = urlParams.get('oda');
+  const codeInput = document.getElementById('input-room-code');
+  if (invitedCode) {
+    codeInput.value = invitedCode.trim().toUpperCase().slice(0, 5);
+  }
+
+  const nameInput = document.getElementById('input-name');
+  if (urlParams.get('test') === '1') {
+    nameInput.value = `Oyuncu ${Math.floor(10 + Math.random() * 89)}`;
+  } else {
+    nameInput.value = localStorage.getItem('k4_name') || '';
+  }
+
+  function getCleanPlayerName() {
+    const n = nameInput.value.trim() || `Astronot ${Math.floor(10 + Math.random() * 89)}`;
+    if (urlParams.get('test') !== '1') {
+      localStorage.setItem('k4_name', n);
+    }
+    return n;
+  }
+
+  document.getElementById('btn-host-p2p').addEventListener('click', () => {
     ensureAudio();
     playSfx('click');
-    const name = nameInput.value.trim() || `Astronot ${Math.floor(10 + Math.random() * 89)}`;
-    localStorage.setItem('k4_name', name);
-    connectAndJoin(name);
+    startP2pHost(getCleanPlayerName());
   });
-  nameInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') document.getElementById('btn-join').click();
+
+  document.getElementById('btn-join-p2p').addEventListener('click', () => {
+    ensureAudio();
+    playSfx('click');
+    joinP2pRoom(getCleanPlayerName(), codeInput.value);
+  });
+
+  codeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('btn-join-p2p').click();
+  });
+
+  document.getElementById('btn-join-lan').addEventListener('click', () => {
+    ensureAudio();
+    playSfx('click');
+    joinLocalLanServer(getCleanPlayerName());
+  });
+
+  document.getElementById('btn-leave-room').addEventListener('click', () => {
+    playSfx('click');
+    teardownConnection();
+    showScreen('join');
+  });
+
+  document.getElementById('btn-copy-code').addEventListener('click', () => {
+    if (!activeRoomCode) return;
+    navigator.clipboard.writeText(activeRoomCode).then(() => {
+      showToast(`Oda kodu kopyalandı: ${activeRoomCode}`, 'success');
+    }).catch(() => {});
+  });
+
+  document.getElementById('btn-copy-link').addEventListener('click', () => {
+    if (!activeRoomCode) return;
+    const base = `${location.origin}${location.pathname}`;
+    const link = `${base}?oda=${activeRoomCode}`;
+    navigator.clipboard.writeText(link).then(() => {
+      showToast('Davet linki panoya kopyalandı! Arkadaşlarına gönderebilirsin.', 'success');
+    }).catch(() => {});
+  });
+
+  document.getElementById('btn-open-tab').addEventListener('click', () => {
+    if (!activeRoomCode) return;
+    const base = `${location.origin}${location.pathname}`;
+    window.open(`${base}?oda=${activeRoomCode}&test=1`, '_blank');
   });
 
   document.getElementById('btn-sound-toggle').addEventListener('click', (e) => {
     soundEnabled = !soundEnabled;
-    e.currentTarget.textContent = soundEnabled ? '🔊 Ses Açık' : '🔇 Ses Kapalı';
+    e.currentTarget.textContent = soundEnabled ? '🔊 Ses' : '🔇 Sessiz';
   });
 
   // ==========================================================================
-  // LOBBY & OVERLAY UPDATES (DIFFED SIGNATURES TO PREVENT BUTTON FLICKER)
+  // LOBBY & OVERLAY UPDATES
   // ==========================================================================
   let sigColors = '';
   let sigLobbyPlayers = '';
@@ -222,7 +494,7 @@
     if (role === 'impostor') {
       title.textContent = '🦠 HAİNSİN!';
       title.style.color = '#f43f5e';
-      desc.textContent = `Mürettebatı fark ettirmeden enfekte et, terminallere gizli virüs kur veya onları yanlış kişiyi karantinaya almaya ikna et!`;
+      desc.textContent = 'Mürettebatı fark ettirmeden enfekte et, terminallere gizli virüs kur veya onları yanlış kişiyi karantinaya almaya ikna et!';
     } else {
       title.textContent = '👨‍🚀 MASUMSUN';
       title.style.color = '#38bdf8';
@@ -237,7 +509,6 @@
   function handleServerState(nextState) {
     state = nextState;
 
-    // Sync interpolated player coordinates
     for (const p of state.players) {
       if (p.visible && p.x !== null && p.y !== null) {
         if (!renderPos.has(p.id)) {
@@ -287,11 +558,17 @@
     document.getElementById('lobby-count-text').textContent =
       `Bağlı Oyuncu: ${state.players.length} / 6 (4 Kişi İçin Özel Dengelenmiştir)`;
 
+    const isP2P = transportMode === 'p2p-host' || transportMode === 'p2p-guest';
+    document.getElementById('p2p-code-box').classList.toggle('hidden', !isP2P);
+    document.getElementById('lan-box').classList.toggle('hidden', isP2P);
+    if (isP2P) {
+      document.getElementById('lobby-room-code').textContent = activeRoomCode;
+    }
+
     document.getElementById('host-bot-controls').classList.toggle('hidden', !isHost);
     document.getElementById('btn-start-game').classList.toggle('hidden', !isHost);
     document.getElementById('guest-wait-msg').classList.toggle('hidden', isHost);
 
-    // Suit color picker
     const mePlayer = state.players.find(p => p.id === myId);
     const takenIds = state.players.filter(p => p.id !== myId).map(p => p.colorId);
     const nextColorSig = JSON.stringify({ my: mePlayer?.colorId, takenIds });
@@ -315,7 +592,6 @@
       }
     }
 
-    // Player list
     const nextPSig = JSON.stringify(state.players.map(p => [p.id, p.name, p.colorHex, state.hostId]));
     if (nextPSig !== sigLobbyPlayers) {
       sigLobbyPlayers = nextPSig;
@@ -352,7 +628,6 @@
     send({ type: 'return_lobby' });
   });
 
-  // Chat forms & quick chips
   document.getElementById('lobby-chat-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const inp = document.getElementById('lobby-chat-input');
@@ -425,7 +700,6 @@
     document.getElementById('hud-room-badge').textContent = `📍 ${room.shortName}`;
     document.getElementById('hud-wrong-votes').textContent = `⚖️ Hata: ${state.wrongVotes}/${state.maxWrongVotes}`;
 
-    // Quarantine banner
     const qBanner = document.getElementById('quarantine-banner');
     if (me.quarantinedRem > 0) {
       qBanner.classList.remove('hidden');
@@ -434,7 +708,6 @@
       qBanner.classList.add('hidden');
     }
 
-    // Alerts stack
     const alerts = [];
     if (state.bioCollapseRem > 0) {
       alerts.push({
@@ -444,15 +717,15 @@
     } else if (state.bioWarningLevel === 1) {
       alerts.push({
         tone: 'warn',
-        text: `☣️ BİYOLOJİK UYARI: İstasyonda yüksek enfeksiyon yayılımı tespit edildi! Revir'de taranın!`
+        text: '☣️ BİYOLOJİK UYARI: İstasyonda yüksek enfeksiyon yayılımı tespit edildi! Revirde taranın!'
       });
     }
 
     if (state.crisis) {
       if (state.crisis.type === 'lights') {
-        alerts.push({ tone: 'warn', text: `🌑 ELEKTRİK KESİNTİSİ! Elektrik Santralindeki Şalter Panelini onarın!` });
+        alerts.push({ tone: 'warn', text: '🌑 ELEKTRİK KESİNTİSİ! Elektrik Santralindeki Şalter Panelini onarın!' });
       } else {
-        alerts.push({ tone: 'danger', text: `☢️ REAKTÖR AŞIRI YÜKLENİYOR! Reaktör Soğutma Vanasını acilen onarın!` });
+        alerts.push({ tone: 'danger', text: '☢️ REAKTÖR AŞIRI YÜKLENİYOR! Reaktör Soğutma Vanasını acilen onarın!' });
       }
     }
 
@@ -462,14 +735,13 @@
       alerts.push({ tone: 'danger', text: `🦠 AKTİF VİRÜS TESPİT EDİLDİ: ${rv.roomName}! Terminali imha edin!` });
     }
     if (hiddenWarningViruses.length > 0 && revealedViruses.length === 0) {
-      alerts.push({ tone: 'warn', text: `⚠️ SİSTEM SIZINTISI: Bir odada gizli sabotaj virüsü çalışıyor!` });
+      alerts.push({ tone: 'warn', text: '⚠️ SİSTEM SIZINTISI: Bir odada gizli sabotaj virüsü çalışıyor!' });
     }
 
     document.getElementById('hud-alerts').innerHTML = alerts
       .map(a => `<div class="alert-pill ${a.tone}">${escapeHtml(a.text)}</div>`)
       .join('');
 
-    // Task checklist
     const nextTaskSig = JSON.stringify({ role: me.role, tasks: me.tasks });
     if (nextTaskSig !== sigTasks) {
       sigTasks = nextTaskSig;
@@ -484,7 +756,6 @@
     renderContextualActionButtons();
   }
 
-  // Compute available actions at current position & build right-bottom button cluster
   let currentPrimaryAction = null;
 
   function renderContextualActionButtons() {
@@ -500,7 +771,6 @@
       return;
     }
 
-    // If inside a vent (Impostor)
     if (me.inVentId) {
       const curVent = MAP.VENTS.find(v => v.id === me.inVentId);
       if (curVent) {
@@ -525,40 +795,22 @@
         fn: () => send({ type: 'vent_action', action: 'exit' })
       });
     } else {
-      // 1. Primary Nearby Station Interactions
-      // Crisis repair check
       if (state.crisis) {
         const panel = MAP.CRISIS_PANELS[state.crisis.type];
         if (panel && Math.hypot(me.x - panel.x, me.y - panel.y) <= 100) {
           const act = () => openCrisisRepairModal(state.crisis.type);
           currentPrimaryAction = act;
-          buttons.push({
-            id: 'fix_crisis',
-            label: '🔧 KRİZİ ONAR',
-            hint: 'Tuş: E',
-            cls: 'warn',
-            disabled: false,
-            fn: act
-          });
+          buttons.push({ id: 'fix_crisis', label: '🔧 KRİZİ ONAR', hint: 'Tuş: E', cls: 'warn', disabled: false, fn: act });
         }
       }
 
-      // Virus defuse check
       const defusable = state.viruses.find(v => v.canDefuse);
       if (defusable) {
         const act = () => openVirusDefuseModal();
         if (!currentPrimaryAction) currentPrimaryAction = act;
-        buttons.push({
-          id: 'defuse_virus',
-          label: '🛡️ VİRÜSÜ İMHA ET',
-          hint: 'Tuş: E',
-          cls: 'warn',
-          disabled: false,
-          fn: act
-        });
+        buttons.push({ id: 'defuse_virus', label: '🛡️ VİRÜSÜ İMHA ET', hint: 'Tuş: E', cls: 'warn', disabled: false, fn: act });
       }
 
-      // Nearby incomplete task check
       const nearTaskEntry = me.tasks.find(t => {
         if (t.completed) return false;
         const meta = MAP.TASKS.find(m => m.id === t.id);
@@ -571,14 +823,13 @@
         buttons.push({
           id: 'do_task',
           label: me.role === 'impostor' ? '🎭 SAHTE GÖREV' : '🛠️ GÖREV YAP',
-          hint: `${meta.shortTitle || meta.roomName} (E)`,
+          hint: `${meta.roomName} (E)`,
           cls: 'primary',
           disabled: false,
           fn: act
         });
       }
 
-      // Revir Bio-Scanner
       if (Math.hypot(me.x - MAP.BIO_SCANNER.x, me.y - MAP.BIO_SCANNER.y) <= 100) {
         const cd = me.cooldowns.scan;
         const cureCd = me.cooldowns.cureStation;
@@ -594,35 +845,18 @@
         });
       }
 
-      // Security CCTV Terminal
       if (Math.hypot(me.x - MAP.CCTV_TERMINAL.x, me.y - MAP.CCTV_TERMINAL.y) <= 100) {
         const act = () => openCctvModal();
         if (!currentPrimaryAction) currentPrimaryAction = act;
-        buttons.push({
-          id: 'open_cctv',
-          label: '📹 KAMERALAR',
-          hint: 'Tuş: E',
-          cls: 'primary',
-          disabled: false,
-          fn: act
-        });
+        buttons.push({ id: 'open_cctv', label: '📹 KAMERALAR', hint: 'Tuş: E', cls: 'primary', disabled: false, fn: act });
       }
 
-      // Navigation Motion Sensor Console
       if (Math.hypot(me.x - MAP.MOTION_TERMINAL.x, me.y - MAP.MOTION_TERMINAL.y) <= 100) {
         const act = () => openSensorLogsModal();
         if (!currentPrimaryAction) currentPrimaryAction = act;
-        buttons.push({
-          id: 'open_sensors',
-          label: '📡 SENSÖR KAYDI',
-          hint: 'Tuş: E',
-          cls: 'primary',
-          disabled: false,
-          fn: act
-        });
+        buttons.push({ id: 'open_sensors', label: '📡 SENSÖR KAYDI', hint: 'Tuş: E', cls: 'primary', disabled: false, fn: act });
       }
 
-      // Emergency Meeting Button
       if (Math.hypot(me.x - MAP.EMERGENCY_BUTTON.x, me.y - MAP.EMERGENCY_BUTTON.y) <= 105) {
         const emCd = state.bioCollapseRem > 0 ? 0 : me.cooldowns.emergency;
         const canPress = state.bioCollapseRem > 0 || (me.hasEmergencyBtn && emCd === 0);
@@ -638,9 +872,7 @@
         });
       }
 
-      // 2. Hain (Impostor) Special Abilities
       if (me.role === 'impostor') {
-        // Check clean crewmate in range
         const hasCleanTarget = state.players.some(p =>
           p.id !== me.id &&
           p.visible &&
@@ -658,7 +890,6 @@
           fn: () => send({ type: 'infect_target' })
         });
 
-        // Plant hidden virus near virus node
         const nearVNode = MAP.VIRUS_NODES.find(
           n => Math.hypot(n.x - me.x, n.y - me.y) <= 98 &&
                !state.viruses.some(v => v.nodeId === n.id)
@@ -675,7 +906,6 @@
           });
         }
 
-        // Enter Vent
         const nearVent = MAP.VENTS.find(v => Math.hypot(v.x - me.x, v.y - me.y) <= 85);
         const ventCd = me.cooldowns.vent;
         if (nearVent) {
@@ -689,7 +919,6 @@
           });
         }
 
-        // Major Crisis Sabotages
         const criCd = me.cooldowns.crisis;
         const crisisLocked = Boolean(state.crisis) || criCd > 0;
         buttons.push({
@@ -780,9 +1009,8 @@
         btn.textContent = k;
         btn.addEventListener('click', () => {
           playSfx('click');
-          if (k === 'C') {
-            typed = '';
-          } else if (k === '✓') {
+          if (k === 'C') typed = '';
+          else if (k === '✓') {
             if (typed === code) finishTask();
             else typed = '';
           } else if (typed.length < 4) {
@@ -868,15 +1096,20 @@
       const startHold = (e) => { e.preventDefault(); holding = true; playSfx('click'); };
       const stopHold = () => { holding = false; };
       btn.addEventListener('pointerdown', startHold);
-      window.addEventListener('pointerup', stopHold, { once: false });
+      window.addEventListener('pointerup', stopHold);
 
       const timer = setInterval(() => {
-        if (activeModalType !== 'task') { clearInterval(timer); return; }
+        if (activeModalType !== 'task') {
+          window.removeEventListener('pointerup', stopHold);
+          clearInterval(timer);
+          return;
+        }
         if (holding) pct = Math.min(100, pct + 3.2);
         else pct = Math.max(0, pct - 1.5);
         bar.style.width = `${pct}%`;
         btn.textContent = `⚡ BASILI TUT (%${Math.round(pct)})`;
         if (pct >= 100) {
+          window.removeEventListener('pointerup', stopHold);
           clearInterval(timer);
           finishTask();
         }
@@ -886,7 +1119,7 @@
       modalBody.innerHTML = `
         <p class="muted" style="margin-bottom:12px">Frekans sürgüsünü hedef değere hizalayın:</p>
         <div style="font-size:20px;font-weight:800;margin-bottom:10px">
-          Hedef: <span style="color:#4ade80">${targetVal} Hz</span> &nbsp;|&nbsp; Şu An: <span id="sl-cur" style="color:#38bdf8">0 Hz</span>
+          Hedef: <span style="color:#4ade80">${targetVal} Hz</span> &nbsp;|&nbsp; Şu An: <span id="sl-cur" style="color:#38bdf8">5 Hz</span>
         </div>
         <input id="sl-range" type="range" min="0" max="100" value="5" style="width:88%;height:34px;cursor:pointer" />
         <div style="margin-top:14px">
@@ -903,7 +1136,6 @@
       });
       lockBtn.addEventListener('click', finishTask);
     } else {
-      // 'vials' bio-sample game
       const anomalyIdx = Math.floor(Math.random() * 4);
       modalBody.innerHTML = `
         <p class="muted" style="margin-bottom:14px">Anormal reaksiyon gösteren (kırmızı/bozuk) numune tüpünü seçin:</p>
@@ -1020,7 +1252,7 @@
   function updateSensorLogsModalContent() {
     if (activeModalType !== 'sensors' || !state) return;
     if (!state.sensorLogs || state.sensorLogs.length === 0) {
-      modalBody.innerHTML = `<p class="muted" style="padding:20px">Henüz koridor sensörlerinden geçiş kaydı yok.</p>`;
+      modalBody.innerHTML = '<p class="muted" style="padding:20px">Henüz koridor sensörlerinden geçiş kaydı yok.</p>';
       return;
     }
     modalBody.innerHTML = `
@@ -1029,7 +1261,7 @@
           <div style="padding:10px 12px;border-radius:10px;background:#1e293b;border:1px solid ${l.bioTrace ? '#f59e0b' : 'rgba(148,163,184,0.2)'};display:flex;justify-content:space-between;align-items:center">
             <div>
               <strong>${escapeHtml(l.sensorName)}</strong>
-              ${l.bioTrace ? `<span style="margin-left:6px;color:#fbbf24;font-size:11.5px;font-weight:800">[☣️ BİYO-İZ TESPİT EDİLDİ]</span>` : ''}
+              ${l.bioTrace ? '<span style="margin-left:6px;color:#fbbf24;font-size:11.5px;font-weight:800">[☣️ BİYO-İZ TESPİT EDİLDİ]</span>' : ''}
             </div>
             <span class="muted">${l.agoSec} sn önce</span>
           </div>
@@ -1055,7 +1287,7 @@
   }
 
   // ==========================================================================
-  // EMERGENCY MEETING & END SCREEN UI
+  // MEETING & END SCREEN
   // ==========================================================================
   document.getElementById('btn-vote-skip').addEventListener('click', () => {
     playSfx('click');
@@ -1101,8 +1333,8 @@
       for (const p of state.players) {
         const card = document.createElement('div');
         card.className = `vote-card ${m.myVote === p.id ? 'selected' : ''}`;
-        const qTag = p.quarantinedRem > 0 ? `<span style="color:#67e8f9;font-size:11px">🔒 Karantinada</span>` : '';
-        const vTag = p.hasVoted ? `<span class="voted-tag">OY VERDİ</span>` : '';
+        const qTag = p.quarantinedRem > 0 ? '<span style="color:#67e8f9;font-size:11px">🔒 Karantinada</span>' : '';
+        const vTag = p.hasVoted ? '<span class="voted-tag">OY VERDİ</span>' : '';
         const countBadge = m.result ? `<strong style="font-size:15px;color:#fde047">${m.result.counts[p.id] || 0} Oy</strong>` : '';
 
         card.innerHTML = `
@@ -1203,12 +1435,9 @@
     }
   });
 
-  window.addEventListener('keyup', (e) => {
-    keys.delete(e.key.toLowerCase());
-  });
+  window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
   window.addEventListener('blur', () => keys.clear());
 
-  // Touch / Pointer Virtual Joystick
   const joyZone = document.getElementById('joystick-zone');
   const joyKnob = document.getElementById('joystick-knob');
   let joyPointerId = null;
@@ -1253,7 +1482,6 @@
     joyDy = dy / maxR;
   }
 
-  // Poll combined input vector at 30Hz
   setInterval(() => {
     if (!state || state.phase !== 'playing') return;
     let dx = joyDx;
@@ -1306,15 +1534,12 @@
     requestAnimationFrame(renderFrame);
     if (!state || state.phase === 'lobby') return;
 
-    if (activeModalType === 'sensors') {
-      updateSensorLogsModalContent();
-    }
+    if (activeModalType === 'sensors') updateSensorLogsModalContent();
 
     const W = canvas.width;
     const H = canvas.height;
     const mePos = renderPos.get(myId) || { x: state.me.x, y: state.me.y, walkPhase: 0 };
 
-    // Interpolate visible players smoothly
     for (const p of state.players) {
       if (!p.visible || p.x === null) continue;
       const rp = renderPos.get(p.id);
@@ -1338,20 +1563,15 @@
     const offsetX = Math.round(W / 2 - camX);
     const offsetY = Math.round(H / 2 - camY);
 
-    // 1. Background Void
     ctx.fillStyle = '#04070f';
     ctx.fillRect(0, 0, W, H);
 
     ctx.save();
     ctx.translate(offsetX, offsetY);
 
-    // 2. Draw Corridors & Rooms
-    drawStationFloors(ctx, ts);
-
-    // 3. Draw Props, Terminals, Footprints, Clues & Vents
+    drawStationFloors(ctx);
     drawStationProps(ctx, ts);
 
-    // 4. Draw Visible Astronauts
     const sortedPlayers = [...state.players]
       .filter(p => p.visible && renderPos.has(p.id))
       .sort((a, b) => renderPos.get(a.id).y - renderPos.get(b.id).y);
@@ -1363,10 +1583,8 @@
 
     ctx.restore();
 
-    // 5. Dynamic 2D Fog-of-War & Wall Shadows
     drawFogOfWar(W, H, mePos.x, mePos.y, offsetX, offsetY, state.me.visionRadius);
 
-    // 6. Subtle Always-Readable Room Name Watermarks Above Fog
     ctx.save();
     ctx.translate(offsetX, offsetY);
     ctx.font = '700 13px "Segoe UI", sans-serif';
@@ -1377,34 +1595,24 @@
     }
     ctx.restore();
 
-    // 7. Render Live CCTV or Minimap if open
     if (activeModalType === 'cctv') renderLiveCctvFeeds(ts);
     if (activeModalType === 'minimap') renderMinimapCanvas(ts);
   }
 
-  function drawStationFloors(c, ts) {
-    // Corridors
+  function drawStationFloors(c) {
     for (const cor of MAP.CORRIDORS) {
-      const x = cor.tx * MAP.TILE;
-      const y = cor.ty * MAP.TILE;
-      const w = cor.tw * MAP.TILE;
-      const h = cor.th * MAP.TILE;
       c.fillStyle = '#141d2e';
-      c.fillRect(x, y, w, h);
+      c.fillRect(cor.tx * MAP.TILE, cor.ty * MAP.TILE, cor.tw * MAP.TILE, cor.th * MAP.TILE);
     }
 
-    // Rooms
     for (const r of MAP.ROOMS) {
       c.fillStyle = r.color;
       c.fillRect(r.x, r.y, r.w, r.h);
-
-      // Subtle room accent trim
       c.strokeStyle = r.accent + '44';
       c.lineWidth = 2;
       c.strokeRect(r.x + 2, r.y + 2, r.w - 4, r.h - 4);
     }
 
-    // Subtle 40px tile grid lines over walkable areas
     c.strokeStyle = 'rgba(148, 163, 184, 0.06)';
     c.lineWidth = 1;
     c.beginPath();
@@ -1418,7 +1626,6 @@
     }
     c.stroke();
 
-    // Interior Solid Pillars & Wall Borders
     for (const p of MAP.PILLARS) {
       c.fillStyle = '#090e1a';
       c.fillRect(p.tx * MAP.TILE, p.ty * MAP.TILE, p.tw * MAP.TILE, p.th * MAP.TILE);
@@ -1440,7 +1647,6 @@
   function drawStationProps(c, ts) {
     const pulse = 0.5 + 0.5 * Math.sin(ts * 0.006);
 
-    // Floor grates (footprint zones)
     for (const gz of MAP.FOOTPRINT_ZONES) {
       c.fillStyle = 'rgba(15, 23, 42, 0.75)';
       c.beginPath();
@@ -1451,7 +1657,6 @@
       c.stroke();
     }
 
-    // Fading Footprints
     for (const fp of state.footprints) {
       c.save();
       c.translate(fp.x, fp.y);
@@ -1464,7 +1669,6 @@
       c.restore();
     }
 
-    // Quarantine Glass Pod in Merkez
     const qp = MAP.QUARANTINE_POD;
     c.fillStyle = 'rgba(6, 182, 212, 0.12)';
     c.fillRect(qp.x, qp.y, qp.w, qp.h);
@@ -1476,7 +1680,6 @@
     c.textAlign = 'center';
     c.fillText('KARANTİNA KAPSÜLÜ', qp.cx, qp.y - 5);
 
-    // Emergency Meeting Table & Button
     const eb = MAP.EMERGENCY_BUTTON;
     c.fillStyle = '#1e293b';
     c.beginPath();
@@ -1485,7 +1688,6 @@
     c.strokeStyle = '#64748b';
     c.lineWidth = 3;
     c.stroke();
-
     c.fillStyle = '#ef4444';
     c.beginPath();
     c.arc(eb.x, eb.y, 16, 0, Math.PI * 2);
@@ -1494,7 +1696,6 @@
     c.font = '700 11px sans-serif';
     c.fillText('ACİL TOPLANTI', eb.x, eb.y + 58);
 
-    // Revir Bio-Scanner Platform
     const bs = MAP.BIO_SCANNER;
     const scanActive = state.scannerPulseActive;
     c.fillStyle = scanActive ? 'rgba(45, 212, 191, 0.4)' : 'rgba(45, 212, 191, 0.14)';
@@ -1507,7 +1708,6 @@
     c.fillStyle = '#5eead4';
     c.fillText('🧪 BİYO-TARAYICI', bs.x, bs.y + 48);
 
-    // Security CCTV Desk
     const cctv = MAP.CCTV_TERMINAL;
     c.fillStyle = '#312e81';
     c.fillRect(cctv.x - 24, cctv.y - 16, 48, 32);
@@ -1516,7 +1716,6 @@
     c.fillStyle = '#c4b5fd';
     c.fillText('📹 KAMERALAR', cctv.x, cctv.y + 32);
 
-    // Navigation Motion Sensor Console
     const mt = MAP.MOTION_TERMINAL;
     c.fillStyle = '#1e3a8a';
     c.fillRect(mt.x - 24, mt.y - 16, 48, 32);
@@ -1525,7 +1724,6 @@
     c.fillStyle = '#93c5fd';
     c.fillText('📡 SENSÖR KAYDI', mt.x, mt.y + 32);
 
-    // Physical Hallway CCTV Cameras (blinking red LED when watched!)
     for (const cam of MAP.CAMERAS) {
       c.fillStyle = '#334155';
       c.fillRect(cam.x - 8, cam.y - 8, 16, 16);
@@ -1537,7 +1735,6 @@
       }
     }
 
-    // Corridor Motion & Bio-Trace Sensor Arches
     for (const sens of MAP.CORRIDOR_SENSORS) {
       const bioFlash = Boolean(state.sensorFlashes[sens.id]);
       c.strokeStyle = bioFlash ? `rgba(245, 158, 11, ${0.55 + pulse * 0.45})` : 'rgba(56, 189, 248, 0.25)';
@@ -1549,7 +1746,6 @@
       }
     }
 
-    // Vents
     for (const v of MAP.VENTS) {
       c.fillStyle = '#0f172a';
       c.fillRect(v.x - 20, v.y - 14, 40, 28);
@@ -1564,7 +1760,6 @@
       }
     }
 
-    // Virus Terminals & Active Viruses
     for (const vn of MAP.VIRUS_NODES) {
       const activeV = state.viruses.find(v => v.nodeId === vn.id && v.revealed);
       c.fillStyle = activeV ? '#881337' : '#1e293b';
@@ -1583,7 +1778,6 @@
       }
     }
 
-    // Crisis Repair Panels when Crisis Active
     if (state.crisis) {
       const cp = MAP.CRISIS_PANELS[state.crisis.type];
       if (cp) {
@@ -1596,7 +1790,6 @@
       }
     }
 
-    // Player's Assigned Incomplete Tasks (Glowing Yellow Beacons)
     const myTaskIds = new Set(state.me.tasks.filter(t => !t.completed).map(t => t.id));
     for (const t of MAP.TASKS) {
       const isMine = myTaskIds.has(t.id);
@@ -1613,7 +1806,6 @@
       }
     }
 
-    // Nearby Forensic UV Clues
     for (const cl of state.clues) {
       c.strokeStyle = '#38bdf8';
       c.lineWidth = 2;
@@ -1629,7 +1821,6 @@
 
   function drawAstronaut(c, p, x, y, walkPhase) {
     if (p.id === myId && state.me.inVentId) {
-      // Hidden inside vent indicator
       c.strokeStyle = '#fb7185';
       c.lineWidth = 2;
       c.beginPath();
@@ -1644,13 +1835,11 @@
     c.save();
     c.translate(x, y + bob);
 
-    // Ground shadow
     c.fillStyle = 'rgba(0, 0, 0, 0.42)';
     c.beginPath();
     c.ellipse(0, 18 - bob, 15, 6, 0, 0, Math.PI * 2);
     c.fill();
 
-    // Backpack
     c.fillStyle = p.colorHex;
     c.strokeStyle = '#090d16';
     c.lineWidth = 2.5;
@@ -1659,27 +1848,23 @@
     c.fill();
     c.stroke();
 
-    // Suit Body
     c.fillStyle = p.colorHex;
     c.beginPath();
     c.roundRect(-13, -17, 26, 31, [13, 13, 6, 6]);
     c.fill();
     c.stroke();
 
-    // Visor
     c.fillStyle = '#7dd3fc';
     c.beginPath();
     c.roundRect(dir > 0 ? -2 : -14, -12, 16, 10, 5);
     c.fill();
     c.stroke();
 
-    // Visor Glare
     c.fillStyle = '#e0f2fe';
     c.beginPath();
     c.roundRect(dir > 0 ? 3 : -10, -10, 7, 3.5, 2);
     c.fill();
 
-    // Impostor Bio-HUD indicator (ONLY visible to Impostor!)
     if (p.infectionView && p.infectionView !== 'clean' && p.id !== myId) {
       c.fillStyle = p.infectionView === 'infected' ? '#f43f5e' : '#f59e0b';
       c.font = '700 10.5px sans-serif';
@@ -1687,7 +1872,6 @@
       c.fillText(p.infectionView === 'infected' ? '☣️ ENFEKTE' : '⏳ KULUÇKA', 0, -34);
     }
 
-    // Player Nameplate
     c.font = '700 12px "Segoe UI", sans-serif';
     c.textAlign = 'center';
     c.fillStyle = 'rgba(4, 7, 15, 0.72)';
@@ -1699,7 +1883,6 @@
     c.restore();
   }
 
-  // Fast 2D Wall Shadow Extrusion Fog-of-War
   function drawFogOfWar(W, H, px, py, offsetX, offsetY, visionR) {
     const scale = 0.5;
     const lw = lightCanvas.width;
@@ -1714,7 +1897,6 @@
     const sy = (py + offsetY) * scale;
     const sr = visionR * scale;
 
-    // Punch soft vision circle
     lightCtx.globalCompositeOperation = 'destination-out';
     const grad = lightCtx.createRadialGradient(sx, sy, sr * 0.45, sx, sy, sr);
     grad.addColorStop(0, 'rgba(0,0,0,1)');
@@ -1725,7 +1907,6 @@
     lightCtx.arc(sx, sy, sr, 0, Math.PI * 2);
     lightCtx.fill();
 
-    // Extrude wall shadows over punched circle so adjacent rooms stay concealed
     lightCtx.globalCompositeOperation = 'source-over';
     lightCtx.fillStyle = 'rgba(3, 6, 14, 0.94)';
     const maxR = visionR + 80;
@@ -1742,7 +1923,6 @@
       const d1 = Math.hypot(dx1, dy1) || 1;
       const d2 = Math.hypot(dx2, dy2) || 1;
 
-      // Offset by 3px behind the wall edge so the wall border itself stays lit
       const ax1 = (seg.x1 + (dx1 / d1) * 3 + offsetX) * scale;
       const ay1 = (seg.y1 + (dy1 / d1) * 3 + offsetY) * scale;
       const ax2 = (seg.x2 + (dx2 / d2) * 3 + offsetX) * scale;
@@ -1765,7 +1945,7 @@
     ctx.drawImage(lightCanvas, 0, 0, W, H);
   }
 
-  function renderLiveCctvFeeds(ts) {
+  function renderLiveCctvFeeds() {
     const lightsOut = state.crisis && state.crisis.type === 'lights';
     MAP.CAMERAS.forEach((cam, idx) => {
       const cEl = document.getElementById(`cctv-canv-${idx}`);
@@ -1789,7 +1969,7 @@
       cc.save();
       cc.scale(scale, scale);
       cc.translate(cam.viewW / 2 - cam.x, cam.viewH / 2 - cam.y);
-      drawStationFloors(cc, ts);
+      drawStationFloors(cc);
       for (const p of state.players) {
         if (!p.visible || p.x === null) continue;
         if (Math.abs(p.x - cam.x) <= cam.viewW / 2 + 25 && Math.abs(p.y - cam.y) <= cam.viewH / 2 + 25) {
@@ -1799,11 +1979,8 @@
       }
       cc.restore();
 
-      // CRT green scanlines
       cc.fillStyle = 'rgba(16, 185, 129, 0.06)';
-      for (let y = 0; y < ch; y += 4) {
-        cc.fillRect(0, y, cw, 1);
-      }
+      for (let y = 0; y < ch; y += 4) cc.fillRect(0, y, cw, 1);
     });
   }
 
@@ -1837,13 +2014,11 @@
       c.fillText(r.shortName, r.cx, r.cy + 14);
     }
 
-    // Revir Bio-Scanner marker
     c.fillStyle = '#2dd4bf';
     c.beginPath();
     c.arc(MAP.BIO_SCANNER.x, MAP.BIO_SCANNER.y, 26, 0, Math.PI * 2);
     c.fill();
 
-    // Pending tasks
     const myTasks = new Set(state.me.tasks.filter(t => !t.completed).map(t => t.id));
     for (const t of MAP.TASKS) {
       if (!myTasks.has(t.id)) continue;
@@ -1853,7 +2028,6 @@
       c.fill();
     }
 
-    // Active Crisis / Revealed Viruses
     if (state.crisis) {
       const cp = MAP.CRISIS_PANELS[state.crisis.type];
       c.fillStyle = '#ef4444';
@@ -1869,7 +2043,6 @@
       c.fill();
     }
 
-    // My location pulse
     const pulse = 30 + Math.sin(ts * 0.01) * 10;
     c.fillStyle = 'rgba(56, 189, 248, 0.35)';
     c.beginPath();

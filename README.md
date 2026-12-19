@@ -1,11 +1,12 @@
 # KARANTİNA-4 🚀
 
-Yerel ağda (LAN / Wi-Fi) tarayıcı üzerinden oynanan, **4 kişiye özel dengelenmiş** gerçek zamanlı *Hain Kim* (sosyal çıkarım, gizli enfeksiyon ve sabotaj) web oyunu.
+Tarayıcı üzerinden **5 haneli Oda Kodu / Davet Linki (WebRTC PeerJS)** ile doğrudan online veya yerel ağda (`node server.js`) oynanabilen, **4 kişiye özel dengelenmiş** gerçek zamanlı *Hain Kim* (sosyal çıkarım, gizli enfeksiyon ve sabotaj) web oyunu.
 
-Harici hiçbir `npm` paketi gerektirmez; saf **Node.js** (HTTP + RFC-6455 WebSocket) ve **HTML5 Canvas** ile çalışır. Hem bilgisayar (`WASD` + klavye/fare) hem de telefon/tablet (dokunmatik sanal joystick + aksiyon butonları) uyumludur.
+🌐 **Canlı Oyna:** https://nazms23.github.io/karantina-4/
 
 ## Özellikler
 
+- **Sunucusuz Online P2P & Yerel LAN Desteği:** Site üzerinden tek tıkla 5 haneli oda kurup davet linkiyle 4 kişi (bilgisayar, telefon veya tablet) bağlanabilir ya da internetsiz ortamda `node server.js` ile yerel ağda oynayabilirsiniz.
 - **4 Kişilik Özel Denge (3 Masum vs 1 Hain):** Erken ölüm ve oyunu izleme sıkıcılığı yoktur.
 - **Gizli Enfeksiyon & Revir Arındırma:** Hain masumları fark ettirmeden enfekte eder (12 sn kuluçka). Masumlar Revir'deki Biyo-Tarayıcı ile durumlarını kontrol edip arınabilir (38 sn istasyon şarj süresi).
 - **Gizli Virüs & Kriz Sabotajları:** Odalardaki terminallere kurulan gizli virüsler, Elektrik Kesintisi (görüş daralması + kamera kararması) ve Reaktör Aşırı Yüklemesi.
@@ -13,14 +14,9 @@ Harici hiçbir `npm` paketi gerektirmez; saf **Node.js** (HTTP + RFC-6455 WebSoc
 - **Karantina Oylama Sistemi:** Yanlış kişi oylanırsa oyundan elenmez; **45 sn Merkez Karantina Kapsülüne** kilitlenir ve Sabotaj Barı **+%25** ilerler. 2 yanlış oylamada Hain kazanır.
 - **Test Botları:** Lobide tek başına veya eksik kişiyle denemek için yapay zeka bot ekleme desteği.
 
-## Kurulum ve Çalıştırma
-
-Bilgisayarınızda [Node.js](https://nodejs.org/) kurulu olması yeterlidir:
+## Yerelde (Offline LAN) Çalıştırma
 
 ```bash
 node server.js
 ```
-
-Windows'ta doğrudan `BASLAT.bat` dosyasına çift tıklayarak da başlatabilirsiniz.
-
-Sunucu açıldığında ekranda yerel ağ adresiniz görünür (ör. `http://192.168.1.X:3000`). Aynı Wi-Fi ağındaki 4 oyuncu telefon veya bilgisayar tarayıcısından bu adrese girerek hemen oynayabilir.
+*(Windows'ta doğrudan `BASLAT.bat` dosyasına çift tıklayabilirsiniz.)*

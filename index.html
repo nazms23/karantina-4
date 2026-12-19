@@ -3,14 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>KARANTİNA-4 | 4 Kişilik Hain Kim (LAN)</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <title>KARANTİNA-4 | 4 Kişilik Online &amp; LAN Hain Kim</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
   <!-- ==================== JOIN / WELCOME SCREEN ==================== -->
   <div id="screen-join" class="screen active">
     <div class="card join-card">
-      <div class="badge-pill">4 KİŞİLİK YEREL AĞ (LAN) ÖZEL KURGU</div>
+      <div class="badge-pill">4 KİŞİLİK ONLINE (ODA KODLU P2P) &amp; LAN</div>
       <h1 class="logo-title">KARANTİNA<span>-4</span></h1>
       <p class="subtitle">Enfeksiyon &bull; Gizli Sabotaj &bull; Dedektiflik &bull; Karantina Oylaması</p>
 
@@ -19,7 +20,28 @@
         <input id="input-name" type="text" maxlength="16" placeholder="Örn: Kaptan Mert" autocomplete="off" />
       </div>
 
-      <button id="btn-join" class="btn btn-primary btn-lg">İSTASYONA BAĞLAN</button>
+      <div class="connect-grid">
+        <div class="connect-pane pane-host">
+          <h3>🌐 Yeni Oda Kur</h3>
+          <p>Odayı kur, 5 haneli kodu veya davet linkini 3 arkadaşına gönder.</p>
+          <button id="btn-host-p2p" class="btn btn-primary btn-lg">ODA KUR (Host)</button>
+        </div>
+
+        <div class="connect-pane pane-join">
+          <h3>🔑 Odaya Katıl</h3>
+          <p>Arkadaşının kurduğu odanın 5 haneli kodunu girip hemen bağlan.</p>
+          <div class="code-join-row">
+            <input id="input-room-code" type="text" maxlength="5" placeholder="KOD" autocomplete="off" />
+            <button id="btn-join-p2p" class="btn btn-warn">KATIL →</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="lan-direct-wrap" class="lan-direct-wrap hidden">
+        <button id="btn-join-lan" class="btn btn-secondary btn-lg">🏠 Yerel Ağ Sunucusuna (Offline LAN) Bağlan</button>
+      </div>
+
+      <div id="join-status" class="status-box hidden"></div>
       <div id="join-error" class="error-box hidden"></div>
 
       <div class="rules-mini">
@@ -39,10 +61,25 @@
             <h2>BEKLEME LOBİSİ</h2>
             <p id="lobby-count-text" class="muted">Oyuncular bekleniyor (İdeal: 4 Kişi)</p>
           </div>
-          <button id="btn-sound-toggle" class="btn btn-ghost btn-sm" title="Ses Aç/Kapat">🔊 Ses Açık</button>
+          <div style="display:flex;gap:6px">
+            <button id="btn-sound-toggle" class="btn btn-ghost btn-sm" title="Ses Aç/Kapat">🔊 Ses</button>
+            <button id="btn-leave-room" class="btn btn-ghost btn-sm" title="Odadan Ayrıl">✕ Çık</button>
+          </div>
         </div>
 
-        <div id="lan-box" class="lan-box">
+        <!-- Online P2P Room Code Share Box -->
+        <div id="p2p-code-box" class="lan-box hidden">
+          <div class="lan-title">🌐 ONLINE ODA KODU (Arkadaşlarınla Paylaş):</div>
+          <div class="room-code-row">
+            <span id="lobby-room-code" class="big-room-code">-----</span>
+            <button id="btn-copy-code" class="btn btn-secondary btn-xs">📋 Kodu Kopyala</button>
+            <button id="btn-copy-link" class="btn btn-primary btn-xs">🔗 Davet Linki</button>
+            <button id="btn-open-tab" class="btn btn-ghost btn-xs" title="Test için yan sekmede oyuncu aç">+ Yan Sekme</button>
+          </div>
+        </div>
+
+        <!-- Local LAN Info Box -->
+        <div id="lan-box" class="lan-box hidden">
           <div class="lan-title">📡 Aynı Wi-Fi'daki Diğer Oyuncular İçin Bağlantı Adresi:</div>
           <div id="lan-urls" class="lan-urls">Yükleniyor...</div>
         </div>
@@ -78,7 +115,6 @@
   <div id="screen-game" class="screen">
     <canvas id="game-canvas"></canvas>
 
-    <!-- Top Bars HUD -->
     <div class="hud-top">
       <div class="hud-bars">
         <div class="progress-wrap">
@@ -112,28 +148,22 @@
       <div id="hud-alerts" class="hud-alerts"></div>
     </div>
 
-    <!-- Left Task List Panel -->
     <div id="hud-task-panel" class="hud-tasks">
       <div class="tasks-header" id="btn-toggle-tasks">📋 Görev Listesi <span>▾</span></div>
       <ul id="hud-task-items"></ul>
     </div>
 
-    <!-- Quarantine Banner when player is locked in glass pod -->
     <div id="quarantine-banner" class="quarantine-banner hidden">
       🔒 KARANTİNA KAPSÜLÜNDESİN! Serbest kalmaya: <strong id="quarantine-timer">45</strong> sn
     </div>
 
-    <!-- Virtual Touch Joystick (Left Bottom) -->
     <div id="joystick-zone" class="joystick-zone">
       <div id="joystick-base" class="joystick-base">
         <div id="joystick-knob" class="joystick-knob"></div>
       </div>
     </div>
 
-    <!-- Contextual Action Buttons (Right Bottom - PC & Mobile) -->
-    <div id="action-cluster" class="action-cluster">
-      <!-- Populated dynamically based on role & nearby terminals -->
-    </div>
+    <div id="action-cluster" class="action-cluster"></div>
   </div>
 
   <!-- ==================== ROLE REVEAL SPLASH OVERLAY ==================== -->
@@ -219,10 +249,10 @@
     </div>
   </div>
 
-  <!-- Toast Container -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/shared/mapData.js"></script>
-  <script src="/client.js"></script>
+  <script src="./shared/mapData.js"></script>
+  <script src="./shared/gameEngine.js"></script>
+  <script src="./client.js"></script>
 </body>
 </html>
