@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>KARANTİNA-4 | 4 Kişilik Hain Kim (LAN)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ==================== JOIN / WELCOME SCREEN ==================== -->
+  <div id="screen-join" class="screen active">
+    <div class="card join-card">
+      <div class="badge-pill">4 KİŞİLİK YEREL AĞ (LAN) ÖZEL KURGU</div>
+      <h1 class="logo-title">KARANTİNA<span>-4</span></h1>
+      <p class="subtitle">Enfeksiyon &bull; Gizli Sabotaj &bull; Dedektiflik &bull; Karantina Oylaması</p>
+
+      <div class="form-group">
+        <label for="input-name">Astronot Adın</label>
+        <input id="input-name" type="text" maxlength="16" placeholder="Örn: Kaptan Mert" autocomplete="off" />
+      </div>
+
+      <button id="btn-join" class="btn btn-primary btn-lg">İSTASYONA BAĞLAN</button>
+      <div id="join-error" class="error-box hidden"></div>
+
+      <div class="rules-mini">
+        <div><strong>👨‍🚀 3 Masum:</strong> Görevleri %100 yap veya toplantıda Hain'i yakala. Revirde taran, kameraları ve sensörleri izle!</div>
+        <div><strong>🦠 1 Hain:</strong> Kimseyi erken öldürüp oyundan atmaz; gizlice <em>enfekte eder</em> ve odalara <em>sabotaj virüsü</em> kurar!</div>
+        <div><strong>⚖️ Karantina Dengesi:</strong> Yanlış kişi oylanırsa elenmez; <strong>45 sn Karantinaya</strong> kilitlenir ve Sabotaj <strong>+%25</strong> artar (2 hatada Hain kazanır).</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== LOBBY SCREEN ==================== -->
+  <div id="screen-lobby" class="screen">
+    <div class="lobby-layout">
+      <div class="card lobby-main">
+        <div class="lobby-header">
+          <div>
+            <h2>BEKLEME LOBİSİ</h2>
+            <p id="lobby-count-text" class="muted">Oyuncular bekleniyor (İdeal: 4 Kişi)</p>
+          </div>
+          <button id="btn-sound-toggle" class="btn btn-ghost btn-sm" title="Ses Aç/Kapat">🔊 Ses Açık</button>
+        </div>
+
+        <div id="lan-box" class="lan-box">
+          <div class="lan-title">📡 Aynı Wi-Fi'daki Diğer Oyuncular İçin Bağlantı Adresi:</div>
+          <div id="lan-urls" class="lan-urls">Yükleniyor...</div>
+        </div>
+
+        <div class="section-label">Kıyafet Rengini Seç</div>
+        <div id="color-picker" class="color-picker"></div>
+
+        <div class="section-label">Bağlı Mürettebat</div>
+        <div id="lobby-players" class="lobby-players"></div>
+
+        <div class="lobby-actions">
+          <div id="host-bot-controls" class="bot-controls hidden">
+            <button id="btn-add-bot" class="btn btn-secondary btn-sm">+ Test Botu Ekle</button>
+            <button id="btn-remove-bot" class="btn btn-ghost btn-sm">- Bot Çıkar</button>
+          </div>
+          <button id="btn-start-game" class="btn btn-primary btn-lg hidden">OYUNU BAŞLAT</button>
+          <div id="guest-wait-msg" class="muted">Kurucunun oyunu başlatması bekleniyor...</div>
+        </div>
+      </div>
+
+      <div class="card lobby-chat-card">
+        <h3>Lobi Sohbeti &amp; Kurallar</h3>
+        <div id="lobby-chat-list" class="chat-list"></div>
+        <form id="lobby-chat-form" class="chat-form">
+          <input id="lobby-chat-input" type="text" maxlength="140" placeholder="Mesaj yaz..." autocomplete="off" />
+          <button type="submit" class="btn btn-secondary">Gönder</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== GAMEPLAY HUD & CANVAS ==================== -->
+  <div id="screen-game" class="screen">
+    <canvas id="game-canvas"></canvas>
+
+    <!-- Top Bars HUD -->
+    <div class="hud-top">
+      <div class="hud-bars">
+        <div class="progress-wrap">
+          <div class="progress-label">
+            <span>🛠️ GÖREVLER (Masum)</span>
+            <span id="hud-task-pct">%0</span>
+          </div>
+          <div class="progress-track">
+            <div id="hud-task-fill" class="progress-fill fill-crew" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-label">
+            <span>☣️ SABOTAJ (Hain)</span>
+            <span id="hud-sab-pct">%0</span>
+          </div>
+          <div class="progress-track">
+            <div id="hud-sab-fill" class="progress-fill fill-imp" style="width:0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hud-meta-row">
+        <div id="hud-role-badge" class="role-badge">MASUM</div>
+        <div id="hud-room-badge" class="room-badge">📍 Merkez</div>
+        <div id="hud-wrong-votes" class="wrong-badge" title="2 Yanlış oylamada Hain kazanır">⚖️ Hata: 0/2</div>
+        <button id="btn-map-toggle" class="btn btn-secondary btn-xs">🗺️ Harita (M)</button>
+      </div>
+
+      <div id="hud-alerts" class="hud-alerts"></div>
+    </div>
+
+    <!-- Left Task List Panel -->
+    <div id="hud-task-panel" class="hud-tasks">
+      <div class="tasks-header" id="btn-toggle-tasks">📋 Görev Listesi <span>▾</span></div>
+      <ul id="hud-task-items"></ul>
+    </div>
+
+    <!-- Quarantine Banner when player is locked in glass pod -->
+    <div id="quarantine-banner" class="quarantine-banner hidden">
+      🔒 KARANTİNA KAPSÜLÜNDESİN! Serbest kalmaya: <strong id="quarantine-timer">45</strong> sn
+    </div>
+
+    <!-- Virtual Touch Joystick (Left Bottom) -->
+    <div id="joystick-zone" class="joystick-zone">
+      <div id="joystick-base" class="joystick-base">
+        <div id="joystick-knob" class="joystick-knob"></div>
+      </div>
+    </div>
+
+    <!-- Contextual Action Buttons (Right Bottom - PC & Mobile) -->
+    <div id="action-cluster" class="action-cluster">
+      <!-- Populated dynamically based on role & nearby terminals -->
+    </div>
+  </div>
+
+  <!-- ==================== ROLE REVEAL SPLASH OVERLAY ==================== -->
+  <div id="overlay-role" class="modal-overlay hidden">
+    <div class="role-splash-card" id="role-splash-card">
+      <div class="role-splash-sub">GİZLİ ROLÜN BELİRLENDİ</div>
+      <h1 id="role-splash-title">MASUM</h1>
+      <p id="role-splash-desc"></p>
+    </div>
+  </div>
+
+  <!-- ==================== INTERACTIVE MODAL (TASKS / CCTV / SENSORS / MINIMAP) ==================== -->
+  <div id="overlay-modal" class="modal-overlay hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-title">Terminal</h3>
+        <button id="btn-modal-close" class="btn btn-ghost btn-xs">✕ Kapat</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- ==================== EMERGENCY MEETING & VOTING OVERLAY ==================== -->
+  <div id="overlay-meeting" class="modal-overlay hidden">
+    <div class="meeting-container">
+      <div class="meeting-header">
+        <div>
+          <h2 id="meeting-title">🚨 ACİL TOPLANTI</h2>
+          <p id="meeting-reason" class="muted"></p>
+        </div>
+        <div class="meeting-timer-box">
+          <span>Kalan Süre</span>
+          <strong id="meeting-timer">75</strong>
+        </div>
+      </div>
+
+      <div class="meeting-warning-bar" id="meeting-warning-bar">
+        ⚖️ Dikkat: Seçilen kişi Masum çıkarsa <strong>45 sn Karantinaya</strong> girer ve Sabotaj <strong>+%25</strong> ilerler! Emin değilseniz <strong>Pas Geç</strong> seçin.
+      </div>
+
+      <div class="meeting-grid">
+        <div class="meeting-left">
+          <div id="meeting-players" class="meeting-players"></div>
+          <div class="meeting-footer-actions">
+            <button id="btn-vote-skip" class="btn btn-secondary">🏳️ PAS GEÇ (Kimseyi Karantinaya Alma)</button>
+          </div>
+          <div id="vote-reveal-box" class="vote-reveal-box hidden">
+            <h3 id="vote-reveal-headline"></h3>
+            <p id="vote-reveal-subtext"></p>
+          </div>
+        </div>
+
+        <div class="meeting-chat">
+          <div class="quick-phrases" id="quick-phrases">
+            <button type="button" class="chip" data-msg="Revirde tarandım, temizim!">🧪 Revirde tarandım!</button>
+            <button type="button" class="chip" data-msg="Kameralara bakıyordum.">📹 Kameradaydım</button>
+            <button type="button" class="chip" data-msg="Elektrik / Reaktör tarafındaydım.">⚡ Güneydeydim</button>
+            <button type="button" class="chip" data-msg="Şüpheli bir hareket gördüm!">👀 Şüpheli gördüm!</button>
+            <button type="button" class="chip" data-msg="Risk almayalım, Pas geçelim.">🏳️ Pas geçelim</button>
+          </div>
+          <div id="meeting-chat-list" class="chat-list"></div>
+          <form id="meeting-chat-form" class="chat-form">
+            <input id="meeting-chat-input" type="text" maxlength="140" placeholder="Tartışmaya yaz..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary">Gönder</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MATCH END OVERLAY ==================== -->
+  <div id="overlay-end" class="modal-overlay hidden">
+    <div class="card end-card">
+      <div id="end-badge" class="badge-pill">OYUN BİTTİ</div>
+      <h1 id="end-title">MASUMLAR KAZANDI!</h1>
+      <p id="end-reason" class="subtitle"></p>
+      <div id="end-impostor-reveal" class="impostor-reveal"></div>
+      <div id="end-roster" class="end-roster"></div>
+      <div class="end-actions">
+        <button id="btn-return-lobby" class="btn btn-primary btn-lg hidden">LOBİYE DÖN (Yeni Tur)</button>
+        <div id="end-wait-host" class="muted">Kurucunun lobiye dönmesi bekleniyor...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/shared/mapData.js"></script>
+  <script src="/client.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "karantina-4",
+  "version": "1.0.0",
+  "description": "4 Kisilik Yerel Ag (LAN) Hain Kim / Enfeksiyon & Sabotaj Web Oyunu",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
